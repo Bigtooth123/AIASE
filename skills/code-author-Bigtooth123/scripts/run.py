@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
-
+from pathlib import Path
 
 def _clamp_confidence(v) -> float:
     try:
@@ -49,8 +49,15 @@ def main(argv: list[str]) -> int:
             "rationale": "run.py invoked without argv payload",
             "confidence": 0.0,
         })
+        
+    arg = argv[1]
     try:
-        payload = json.loads(argv[1])
+        if Path(arg).is_file():
+            with open(arg, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        else:
+            payload = json.loads(arg)
+            
         if not isinstance(payload, dict):
             raise ValueError("payload not an object")
     except (json.JSONDecodeError, ValueError) as e:

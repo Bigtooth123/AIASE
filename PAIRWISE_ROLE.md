@@ -1,5 +1,5 @@
 role: code-author
-skill_path: skills/code-author-<github_id>/
+skill_path: skills/code-author-Bigtooth123/
 
 <!--
    填寫說明:

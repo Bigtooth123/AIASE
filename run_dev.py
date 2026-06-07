@@ -182,7 +182,7 @@ def call_hermes_skill(slash_command: str, payload: dict) -> HermesResult:
 
     payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     arg = f"{slash_command} {payload_str}"
-    cmd = [HERMES_BIN, "chat", "--toolsets", "skills", "-q", arg]
+    cmd = [HERMES_BIN, "chat", "--toolsets", "skills,terminal", "-Q", "-q", arg]  #add terminal and -Q
 
     t0 = time.time()
     try:

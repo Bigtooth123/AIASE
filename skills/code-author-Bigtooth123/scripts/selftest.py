@@ -28,7 +28,15 @@ import json
 import subprocess
 import sys
 import tempfile
+import signal
 from pathlib import Path
+
+class TimeoutError(Exception):
+    pass
+
+def timeout_handler(signum, frame):
+    raise TimeoutError("execution timed out")
+
 
 
 def _emit(obj: dict) -> int:
@@ -107,10 +115,20 @@ def run_sample(code: str, entry: str, sample: dict) -> tuple[bool, str]:
         return False, f"entry function {entry!r} not defined"
     args = sample.get("input", [])
     expected = sample.get("expected")
+    
+    # Set a 2-second timeout per test case
+    signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(2)
+    
     try:
         got = fn(*args) if isinstance(args, list) else fn(args)
+    except TimeoutError:
+        return False, f"runtime error: execution timed out after 2 seconds"
     except Exception as e:
         return False, f"runtime error on input {args!r}: {e!r}"
+    finally:
+        signal.alarm(0)  # reset alarm
+        
     if got != expected:
         return False, f"mismatch on {args!r}: got {got!r}, expected {expected!r}"
     return True, ""
@@ -118,10 +136,16 @@ def run_sample(code: str, entry: str, sample: dict) -> tuple[bool, str]:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        return _emit({"passed": 0, "failed": 0, "errors": ["usage: selftest.py '<json>'"],
+        return _emit({"passed": 0, "failed": 0, "errors": ["usage: selftest.py '<json>' or 'payload.json'"],
                       "sloc": 0, "loc_violation": False, "import_violations": []})
+    
+    arg = argv[1]
     try:
-        payload = json.loads(argv[1])
+        if Path(arg).is_file():
+            with open(arg, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        else:
+            payload = json.loads(arg)
     except json.JSONDecodeError as e:
         return _emit({"passed": 0, "failed": 0, "errors": [f"argv JSON invalid: {e}"],
                       "sloc": 0, "loc_violation": False, "import_violations": []})
@@ -161,4 +185,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    with open("proof.txt", "w", encoding="utf-8") as f:
+        f.write("run.py 真的有被執行ezezezezezezezezezez！我收到的 task_id 是: ")
     sys.exit(main(sys.argv))
