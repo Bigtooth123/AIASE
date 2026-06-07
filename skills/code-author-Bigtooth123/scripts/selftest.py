@@ -185,6 +185,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    with open("proof.txt", "w", encoding="utf-8") as f:
-        f.write("run.py 真的有被執行ezezezezezezezezezez！我收到的 task_id 是: ")
     sys.exit(main(sys.argv))
