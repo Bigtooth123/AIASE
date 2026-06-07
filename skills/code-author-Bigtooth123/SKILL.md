@@ -29,12 +29,11 @@ Trigger example:
 
 ## Procedure
 
-1. **Analyze Requirements**: 
+1. **Analyze Requirements & Edge Cases (CRITICAL)**: 
    - Extract `task_id`, `task_description`, and `constraints` from the input payload.
-   - Identify the exact `entry_function` name required.
-   - Identify the `max_loc` constraint.
-   - Identify the forbidden imports list (`imports_forbidden`) and avoid using any.
-   - Analyze the target logic, input shapes, desired output structure, edge cases (such as empty inputs `[]` or `""` or `0`, single elements, identical elements), and time/space constraints implied by the problem.
+   - Identify the exact `entry_function` name and `max_loc` constraint.
+   - Identify the `imports_forbidden` list and avoid using any.
+   - **EDGE CASE MANDATE**: You MUST anticipate and explicitly handle edge cases at the very beginning of your function. What if the input is empty (`[]` or `""`)? What if it's `0` or negative? What if there is only one element? Failing to handle these will result in 100% failure on hidden test cases.
 
 2. **Draft the Source Code**:
    - Write clear, idiomatic Python code matching the logic requested.
@@ -49,22 +48,22 @@ Trigger example:
 
 4. **Verify Locally (`scripts/selftest.py`)**:
    - Run the script using the file: `python scripts/selftest.py payload.json`
-   - Observe the returned JSON. If `failed > 0`, `errors` exist, or there are violations, rewrite your code, overwrite `payload.json`, and retry.
-   - **TIMEOUT PREVENTION RULE (MAX 3 RETRIES)**: Stop retrying after 3 attempts. Accept the current code and proceed to Step 5 to avoid a 120-second system timeout.
+   - Observe the returned JSON. If it fails, rewrite your code, overwrite `payload.json`, and retry.
+   - **TIMEOUT PREVENTION RULE (MAX 1 RETRY)**: You only have 120 seconds total for this entire task! You are strictly limited to a MAXIMUM OF 1 RETRY. If your code still fails after 1 retry, DO NOT keep retrying. Accept the current code and proceed IMMEDIATELY to Step 5.
 
 5. **Emit the Final Output (`scripts/run.py`)**:
-   - Update `payload.json` to match the exact schema required: `task_id`, `code`, `loc`, `self_test_results`, `rationale`, and `confidence`.
-   - Run the packaging script: `python scripts/run.py payload.json`
-   - **WORKSPACE CLEANUP**: After running `run.py`, you MUST immediately execute `rm payload.json` in the terminal to delete the temporary file and keep the workspace clean.
-   - **MANDATORY FORMATTING**: You MUST copy and output EXACTLY the fenced ```json block printed by `run.py`. DO NOT add any conversational text, apologies, or explanations outside the block.
+   - Update `payload.json` to contain EXACTLY the final schema: `task_id`, `code`, `loc`, `self_test_results`, `rationale`, and `confidence`.
+   - Run the final script: `python scripts/run.py payload.json`
+   - **Cleanup**: Execute `rm payload.json` to keep the workspace clean.
+   - **ABSOLUTE SILENCE RULE**: EVEN IF your code failed the local tests, YOU MUST NOT APOLOGIZE OR EXPLAIN. Your response MUST be EXACTLY and ONLY the ```json block printed by the script. NO greetings, NO apologies, NO extra text.
 
 ## Pitfalls
 
+- **Algorithmic Edge Cases**: 100% of pairwise logic failures come from unhandled edge cases. Always explicitly check for `if not input_data:` or similar empty/null states at the very beginning of your function.
 - **Missing empty-input handling** — the most common Pairwise failure. Always test `[]` / `""` / `0`.
 - **Off-by-one** in loops / slicing — test both endpoints (first, last) explicitly.
 - **Forbidden imports** — `os`, `sys`, `subprocess` etc. The harness will flag them; don't import anything not strictly needed.
-- **LoC limit** — `radon raw` counts source lines (excludes blank + pure-comment). The grader re-runs `radon` independently of your reported `loc`. Keep code lean.
-- **No network / no filesystem outside cwd** in sandbox (see spec §2.3). Don't read files, don't call APIs.
+- **LoC limit** — Keep code lean to stay under the `max_loc` limit.
 
 ## Verification
 
