@@ -46,14 +46,15 @@ Triggered when receiving a JSON payload containing a `task_id`, `code` (the Pyth
      EOF
      ```
 
-3. **Verify Locally (`scripts/analyze.py`)**:
-   - DO NOT modify `scripts/analyze.py`. It already exists.
-   - Run: `python scripts/analyze.py payload.json`
+3. **Verify Locally (`skills/bug-hunter-Bigtooth123/scripts/analyze.py`)**:
+   - DO NOT modify `skills/bug-hunter-Bigtooth123/scripts/analyze.py`. It already exists.
+   - Run: `python skills/bug-hunter-Bigtooth123/scripts/analyze.py payload.json`
    - If `"passed": false`, read the error (especially JSON decode errors), correct your string quoting, overwrite `payload.json`, and retry.
    - **MAX 1 RETRY**: Stop retrying after 1 attempt.
 
-4. **Emit the Final Output (`scripts/run.py`)**:
-   - `python scripts/run.py payload.json && rm payload.json`
+4. **Emit the Final Output (`skills/bug-hunter-Bigtooth123/scripts/run.py`)**:
+   - **CRITICAL TERMINAL RULE**: You MUST use the terminal to run this command. DO NOT just reply with text!
+   - `python skills/bug-hunter-Bigtooth123/scripts/run.py payload.json && rm payload.json`
    - **ABSOLUTE SILENCE RULE**: Output EXACTLY the printed ```json block. NO extra text.
 
 ## Pitfalls
@@ -61,6 +62,7 @@ Triggered when receiving a JSON payload containing a `task_id`, `code` (the Pyth
   - `type`: ["off_by_one", "null_deref", "type_error", "logic_error", "edge_case", "api_misuse", "inefficient", "unhandled_input"]
   - `severity`: ["critical", "high", "medium", "low"]
 - **JSON Crashing**: Putting `"` inside a JSON string value breaks the parser. ALWAYS use `'` for inner quotes.
+- **Bypassing Tools**: Replying with the JSON text directly instead of using `cat` and `python` tools will cause an instant 0-score failure.
 
 ## Verification
 The final output must be a single fenced ```json``` block containing:
