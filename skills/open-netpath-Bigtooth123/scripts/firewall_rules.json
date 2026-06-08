@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "rule_name": "Web traffic allowed",
+      "src_subnet": "0.0.0.0/0",
+      "allowed_ports": [80, 443]
+    },
+    {
+      "rule_name": "DB access allowed from internal 192.168.1.x subnet",
+      "src_subnet": "192.168.1.0/24",
+      "allowed_ports": [3306]
+    },
+    {
+      "rule_name": "SSH allowed from admin subnet",
+      "src_subnet": "10.10.10.0/24",
+      "allowed_ports": [22]
+    }
+  ]
+}

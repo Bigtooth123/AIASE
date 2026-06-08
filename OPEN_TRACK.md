@@ -1,77 +1,49 @@
-<!--
-   Open Track 宣告 — 七個 heading 請照抄,順序也別動。
-   合規判定會自動解析這七節;少一節就 fail gate。
-   詳細要求見規格書 §2.4 與 §4.3。
--->
-
 ## 1. Skill 簡介
-
-(一句話說明你的 skill 做什麼。)
+本 Skill 為「網路路徑診斷器 (NetPath-Validator)」。它能解析工程師輸入的自然語言網路需求（如「Web server 想要用 ssh 連到 DB」），精準擷取來源、目的 IP 與 Port，並利用本地 Python 規則引擎，判斷該連線會被防火牆「Allow」還是「Block」。
 
 ## 2. Skill 名稱與目錄
-
-(你的 skill 在 repo 中的路徑,例如 `skills/open-mytool-<github_id>/`。)
+skills/open-netpath-Bigtooth123/
 
 ## 3. 呼叫方式
+評分環境可以透過以下 `hermes chat -q` 指令呼叫，以下提供 3 個 Public Scenarios 供測試：
 
-(評分環境要如何以 `hermes chat -q` 呼叫你的 skill。需包含:slash command、輸入 JSON 範例、預期輸出 JSON schema 範例。請寫到「照著就能跑」的程度。)
+**情境 A (允許的 Web 流量)：**
+`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_001", "description": "外部使用者 8.8.8.8 想要存取我們的網頁伺服器 192.168.1.10 的 HTTPS 服務。"}'`
 
-**Slash command:**
+**情境 B (被阻擋的 SSH 流量)：**
+`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_002", "description": "192.168.1.10 試圖透過 port 22 連線至資料庫 10.0.0.5"}'`
 
-```
-/open-<short-name>-<github_id>
-```
+**情境 C (允許的特定內部資料庫連線)：**
+`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_003", "description": "我的 API 伺服器 192.168.1.50 需要透過 MySQL 預設 port 連到 DB 10.0.0.5"}'`
 
-**輸入 JSON 範例:**
-
+預期輸出 JSON 範例：
 ```json
 {
-  "task_id": "open_example_001",
-  "input": "..."
-}
-```
-
-**輸出 JSON 範例(此即輸出 schema):**
-
-```json
-{
-  "task_id": "open_example_001",
-  "result": "...",
-  "confidence": 0.0
+  "task_id": "diag_001",
+  "src_ip": "8.8.8.8",
+  "dst_ip": "192.168.1.10",
+  "port": 443,
+  "verdict": "Allow",
+  "rule_hit": "Web traffic allowed",
+  "rationale": "User requested HTTPS, meaning port 443.",
+  "confidence": 0.95
 }
 ```
 
 ## 4. 自定 Verifiable Scenario
-
-(你用什麼 scenario 證明 skill 有效?評分 metric 是什麼?並論證此 metric 為何不可 gameable —— 例如結果可程式化比對、有 ground truth、無法靠亂猜取分。)
-
-**Scenarios(請提供至少 3 個):**
-
-- Scenario 1: ...
-- Scenario 2: ...
-- Scenario 3: ...
-
-**Metric:** (描述評分器如何從輸出 JSON 自動算出分數,例如「`result` 欄位以 bag equality 比對 ground truth」或「以 SHA256 比對固定 reference output」。)
-
-**為何不可 gameable:** (例如:ground truth 對學生不可見、staff perturbation 後仍可重現、無法靠關鍵字 / hardcoded 答案取分。)
+- **Metric 與驗證方式**：評分標準為 `verdict` (Allow/Block) 的 **100% Exact Match**。
+- **不可作弊性 (Anti-gameable)**：
+  1. **職責分離**：LLM 僅負責從自然語言中萃取 `src_ip`, `dst_ip`, `port`。真正的 Pass/Block 邏輯是由 `scripts/selftest.py` 中的硬邏輯引擎（Rule Engine）判斷並自動覆寫結果，LLM 無法竄改最終 Verdict。
+  2. **抗擾動 (Anti-Perturbation)**：助教可隨意改變輸入文本中的 IP 網段或服務名稱（如將 HTTP 寫為 80，或變更為未知 IP）。因為 LLM 無法背誦答案，必須精準擷取後交由 Python 查表，只要違反 Python 腳本內建的規則就會精準回報 Block，不可能靠 hardcode 關鍵字矇混過關。
 
 ## 5. 預期失敗模式
-
-(列出至少 2 種預期會遇到的失敗。可參考規格書 §4.4 MAST taxonomy 的詞彙,說明觸發點與處理方式。)
-
-- 失敗 1: ...(觸發點 / 處理)
-- 失敗 2: ...(觸發點 / 處理)
+1. **(3) 驗證與品質問題 - 型別或萃取錯誤**：LLM 可能抓錯 IP 格式（如抓到 `10.0.0`）或把 port 寫成字串。
+   - **處理方式**：`scripts/selftest.py` 會利用 `ipaddress` 進行嚴格檢驗，若報錯會回傳具體 Error，強制 LLM 進行重試修正。
+2. **(1) 規格與角色問題 - 合約違規**：LLM 可能在最後輸出加入道歉或解釋。
+   - **處理方式**：在 SKILL.md 實施 Absolute Silence Rule 與 `&&` 連鎖指令防禦，將輸出違規機率降至最低。
 
 ## 6. 互動對象
-
-(你的 skill 會跟誰互動?可以是 staff reference skill、Basic/Pairwise 的 skill,或其他同學的 skill(需雙方都宣告)。若需多步自主推理而用了 Hermes subagent,請在此說明 subagent 的觸發條件與終止條件。)
+本 Skill 獨立運作，處理自然語言轉確定性防火牆邏輯的工作，不需與其他 Skill 協作。
 
 ## 7. Token Budget 估算
-
-(預估每個 scenario 的 token 消耗。若 > 50k tokens/scenario,請附理由。)
-
-| Scenario | 預估 input tokens | 預估 output tokens | 預估 total |
-|---|---:|---:|---:|
-| Scenario 1 | | | |
-| Scenario 2 | | | |
-| Scenario 3 | | | |
+預估每個 scenario 消耗 < 2000 tokens。因任務僅為參數擷取，且限制最多重試 1 次，不會引發死迴圈或高昂 token 消耗。
