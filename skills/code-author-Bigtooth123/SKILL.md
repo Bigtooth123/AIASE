@@ -46,14 +46,14 @@ Trigger example:
    - Manually construct at least 3 `sample_inputs` (normal, empty `[]`/`""`/`0`, and tricky edge cases).
    - **CRITICAL ANTI-CRASH RULE**: Do NOT pass JSON inline via the CLI. You MUST write the JSON data into a file named `payload.json` in the current directory first (e.g., using `cat << 'EOF' > payload.json`).
 
-4. **Verify Locally (`skills/code-author-Bigtooth123/scripts/selftest.py`)**:
-   - Run the script using the file: `python skills/code-author-Bigtooth123/scripts/selftest.py payload.json`
+4. **Verify Locally (`scripts/selftest.py`)**:
+   - Run the script using the file: `python scripts/selftest.py payload.json`
    - Observe the returned JSON. If it fails, rewrite your code, overwrite `payload.json`, and retry.
    - **TIMEOUT PREVENTION RULE (MAX 1 RETRY)**: You only have 120 seconds total for this entire task! You are strictly limited to a MAXIMUM OF 1 RETRY. If your code still fails after 1 retry, DO NOT keep retrying. Accept the current code and proceed IMMEDIATELY to Step 5.
 
-5. **Emit the Final Output (`skills/code-author-Bigtooth123/scripts/run.py`)**:
+5. **Emit the Final Output (`scripts/run.py`)**:
    - Update `payload.json` to contain EXACTLY the final schema: `task_id`, `code`, `loc`, `self_test_results`, `rationale`, and `confidence`.
-   - Run the final script: `python skills/code-author-Bigtooth123/scripts/run.py payload.json`
+   - Run the final script: `python scripts/run.py payload.json`
    - **Cleanup**: Execute `rm payload.json` to keep the workspace clean.
    - **ABSOLUTE SILENCE RULE**: EVEN IF your code failed the local tests, YOU MUST NOT APOLOGIZE OR EXPLAIN. Your response MUST be EXACTLY and ONLY the ```json block printed by the script. NO greetings, NO apologies, NO extra text.
 
@@ -67,7 +67,7 @@ Trigger example:
 
 ## Verification
 
-The output of `skills/code-author-Bigtooth123/scripts/run.py` is a single fenced ```json``` block with:
+The output of `scripts/run.py` is a single fenced ```json``` block with:
 
 - `task_id` (must equal input)
 - `code` (string, valid Python defining `entry_function`)

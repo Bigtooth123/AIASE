@@ -46,15 +46,15 @@ Triggered when receiving a JSON payload containing a `task_id`, `code` (the Pyth
      EOF
      ```
 
-3. **Verify Locally (`skills/bug-hunter-Bigtooth123/scripts/analyze.py`)**:
-   - DO NOT modify `skills/bug-hunter-Bigtooth123/scripts/analyze.py`. It already exists.
-   - Run: `python skills/bug-hunter-Bigtooth123/scripts/analyze.py payload.json`
+3. **Verify Locally (`scripts/analyze.py`)**:
+   - DO NOT modify `scripts/analyze.py`. It already exists.
+   - Run: `python scripts/analyze.py payload.json`
    - If `"passed": false`, read the error (especially JSON decode errors), correct your string quoting, overwrite `payload.json`, and retry.
    - **MAX 1 RETRY**: Stop retrying after 1 attempt.
 
-4. **Emit the Final Output (`skills/bug-hunter-Bigtooth123/scripts/run.py`)**:
+4. **Emit the Final Output (`scripts/run.py`)**:
    - **CRITICAL TERMINAL RULE**: You MUST use the terminal to run this command. DO NOT just reply with text!
-   - `python skills/bug-hunter-Bigtooth123/scripts/run.py payload.json && rm payload.json`
+   - `python scripts/run.py payload.json && rm payload.json`
    - **ABSOLUTE SILENCE RULE**: Output EXACTLY the printed ```json block. NO extra text.
 
 ## Pitfalls
