@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-import argparse
-import json
-import sys
+"""text2sql / scripts/run.py — file-based 輸出契約入口（原子寫入結果檔）。
+
+⚠️ 自帶 resolve_result_path，不 import aiase_contract（安裝後找不到 repo 根模組）。
+"""
+import os, json, argparse
+
+
+def resolve_result_path() -> str:
+    return os.environ.get("AIASE_RESULT_PATH") or os.path.join(os.getcwd(), "aiase_result.json")
+
 
 def main():
-    parser = argparse.ArgumentParser(description="AIASE 2026 Basic Track Output Packager")
-    parser.add_argument("--task_id", required=True, help="The input task_id")
-    parser.add_argument("--sql", required=True, help="The verified SQL query")
-    parser.add_argument("--rationale", required=True, help="Explanation of the SQL logic")
-    parser.add_argument("--confidence", type=float, required=True, help="Confidence score between 0.0 and 1.0")
-    
-    args = parser.parse_args()
-    
-    # 建立嚴格符合規格書 §1.4 與 §2.2 要求的資料結構
-    output_dict = {
-        "task_id": args.task_id,
-        "sql": args.sql,
-        "rationale": args.rationale,
-        "confidence": args.confidence
-    }
-
-
-    # 規格書要求：最後一個動作必須輸出單一一段 fenced JSON 區塊
-    # 我們在這裡直接幫 LLM 把 ```json ... ``` 做好
-    print(json.dumps(output_dict, ensure_ascii=False, indent=2))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task_id", required=True)
+    ap.add_argument("--sql", required=True)
+    ap.add_argument("--rationale", default="")
+    ap.add_argument("--confidence", type=float, default=0.5)
+    a = ap.parse_args()
+    result = {"task_id": a.task_id, "sql": a.sql, "rationale": a.rationale, "confidence": a.confidence}
+    path = resolve_result_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False)
+    os.replace(tmp, path)  # 原子寫入，避免讀到寫一半的檔
+    print(f"written ok -> {path}")
 
 
 if __name__ == "__main__":

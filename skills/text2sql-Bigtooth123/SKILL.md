@@ -1,49 +1,57 @@
 ---
 name: text2sql-Bigtooth123
-description: Convert a natural-language question + SQLite schema into a verified, read-only SQL query.
-version: 1.0.0
+description: Convert a natural-language question + SQLite schema into verified SQL, then write the result via scripts/run.py (file-based output contract).
+version: 2.0.0
 metadata:
   hermes:
-    tags: [sql, text2sql, data]
+    tags: [sql, text2sql, data, aiase]
     category: data
+    requires_toolsets: [terminal]
 ---
 
-# Text2SQL Skill
+# text2sql (file-based output contract)
 
 ## When to Use
-Trigger this skill when receiving a JSON input containing `task_id`, `question`, `db_schema`, and `dialect` (sqlite), which requests converting a natural-language question into an executable SQL query.
+Use this skill when the user invokes `/text2sql-Bigtooth123 {json}`.
+The input JSON has this shape:
+`{"task_id":"...","question":"...","db_schema":"CREATE TABLE ...","dialect":"sqlite"}`.
 
 ## Procedure
-1. **Parse Input**: Carefully read the provided `question` and `db_schema` (DDL). Understand the tables, columns, and the relationships between the tables.
-2. **Generate SQL**: Mentally construct a valid, read-only SQLite query. If the question implies unique results (e.g., "List the students..."), make sure to use `SELECT DISTINCT` to avoid duplicates.
-3. **Syntax and Schema Validation (Crucial Step)**:
-   - You have the built-in permission to execute scripts within this skill. Directly execute `scripts/validate_sql.py` passing your generated SQL and the `db_schema` as arguments.
-     Command format: `python scripts/validate_sql.py "<YOUR_GENERATED_SQL>" "<db_schema>"`
-   - Read the JSON result returned by the script:
-     - If `"ok": true`: The syntax is correct. Proceed to step 4.
-     - If `"ok": false`: There is a syntax error or a non-existent column was referenced! Use the provided `"error"` message to fix your SQL, and repeat this validation step (retry up to 3 times).
-4. **Structured Output Contract**:
-   - Once validated, execute the packaging script.
-   - **CRITICAL COMMAND FORMAT**: You MUST wrap the CLI arguments in DOUBLE QUOTES (`"..."`) so that the single quotes inside your SQL do not break the command.
-     Command format: `python scripts/run.py --task_id "<task_id>" --sql "<VALIDATED_SQL>" --rationale "<your_rationale>" --confidence <confidence>`
-   - **MANDATORY FORMATTING**: You MUST wrap the output of the script with triple backticks and the 'json' label. 
-   - Example of the EXACT format you must provide:
-     ```json
-     {
-       "task_id": "...",
-       "sql": "...",
-       "rationale": "...",
-       "confidence": ...
-     }
-     ```
-   - **DO NOT** output the label 'json' alone. **DO NOT** output raw text without the triple backticks. If you fail to include the triple backticks, the automated grading system will reject your answer.
-   - **CRITICAL SAFETY RULE**: Inside the `--rationale` string, you are ABSOLUTELY FORBIDDEN from using any single quotes (`'`) or double quotes (`"`). Remove all quotes and apostrophes from your explanation (e.g., write "did not" instead of "didn't") to prevent fatal CLI syntax crashes.
+You must produce a file-based result. The final answer is not graded.
+
+1. Read `task_id`, `question`, `db_schema`, and `dialect` from the input JSON.
+2. Generate one valid, read-only SQLite SQL query that answers the question using only columns and tables present in `db_schema`.
+3. Use the `terminal` tool synchronously. Do not use process/background tools. Do not just reply with SQL.
+4. Find this skill's directory from the Hermes skill context line that looks like `[Skill directory: ...]`.
+5. Validate the SQL before writing the final result. Run this command with the real absolute skill directory substituted for `<skill_dir>`:
+   ```
+   python3 <skill_dir>/scripts/validate_sql.py "<your SQL>" "<db_schema>"
+   ```
+6. Read the JSON output from `validate_sql.py`.
+   - If `"ok": true`, continue to the result-writing step.
+   - If `"ok": false`, use the `"error"` message to fix the SQL, then run `validate_sql.py` again.
+   - Retry validation up to 3 times. If validation still fails, write the best read-only SQL you have with a lower confidence score.
+7. After validation succeeds, run this command to write the final result file:
+   ```
+   python3 <skill_dir>/scripts/run.py \
+     --task_id "<task_id>" --sql "<validated SQL>" --rationale "<short reason>" --confidence 0.8
+   ```
+8. The script writes the result JSON to `AIASE_RESULT_PATH`. If that environment variable is not set, it writes `./aiase_result.json` in the current working directory.
+9. After the terminal command succeeds, stop. Do not output SQL, JSON, or a fenced code block in the chat response.
+
+Hard requirements:
+- You must validate the SQL by calling `scripts/validate_sql.py` through the `terminal` tool before writing the result.
+- You must call `scripts/run.py` through the `terminal` tool.
+- You must not answer with only a SQL code block.
+- You must not print the result JSON yourself.
+- The grader reads only the result file.
 
 ## Pitfalls
-- **Hallucinated Columns**: It is easy to assume or guess column names (e.g., using `student_name` instead of `name`). Strictly adhere to the provided `db_schema`.
-- **Missing Deduplication**: Multi-table JOINs might produce duplicate rows. Use `SELECT DISTINCT` when appropriate.
-- **Non-Read-Only Commands**: Never generate DML/DDL commands like `INSERT`, `UPDATE`, `DELETE`, or `DROP`.
-- **String Literals**: ALWAYS use single quotes for string values in SQL (e.g., `WHERE dept = 'Cardiology'`). NEVER use double quotes for string values, as SQLite will confuse them with column names.
+- SQL must be a single statement.
+- SQL must be valid SQLite.
+- SQL must be read-only. Do not generate `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, or other DDL/DML.
+- Use single quotes for SQL string literals.
+- If the question asks to list entities and joins may duplicate rows, use `SELECT DISTINCT`.
 
 ## Verification
-The final output must be a single fenced JSON block strictly generated by `scripts/run.py`, and the `task_id` must perfectly match the input.
+The result file must exist and contain a JSON object with matching `task_id`, non-empty `sql`, optional `rationale`, and `confidence` between 0.0 and 1.0.
