@@ -1,77 +1,79 @@
 ---
 name: code-author-Bigtooth123
-description: Implement a Python function from a natural-language task description, self-test, and emit the AIASE 2026 Pairwise Code Author contract.
-version: 0.1.0
+description: Pairwise Code Author. Given a task spec, produce Python code and write the result via scripts/run.py (file-based output contract).
+version: 2.0.0
 metadata:
   hermes:
-    tags: [code, python, aiase-2026]
-    category: code
+    tags: [code, author, pairwise, aiase]
+    category: aiase
+    requires_toolsets: [terminal]
 ---
 
-# Code Author Skill (Pairwise Track)
+# code-author (file-based output contract)
 
 ## When to Use
+Use this skill when the user invokes `/code-author-Bigtooth123 {json}`.
+The input JSON includes `task_id`, `task_description`, and `constraints`.
+`constraints` may include `entry_function`, `max_loc`, and `imports_forbidden`.
 
-When the user sends a JSON payload with `task_description`, `constraints` (entry_function, max_loc, imports_forbidden), and `task_id`. The skill must produce a Python implementation that:
-
-- defines exactly the entry function named in `constraints.entry_function`,
-- does not exceed `constraints.max_loc` source lines (measured by `radon raw`),
-- does not import anything in `constraints.imports_forbidden`,
-- handles realistic edge cases (empty input, single element, extremes — see Pitfalls).
-
-Trigger example:
-
+Example:
 ```
-/code-author-Bigtooth123 {"task_id":"task_042",
-  "task_description":"Implement merge_intervals(intervals): merge overlapping intervals, empty input returns [].",
-  "constraints":{"entry_function":"merge_intervals","max_loc":500,"imports_forbidden":["os","sys"]}}
+/code-author-Bigtooth123 {"task_id":"task_042","task_description":"Implement merge_intervals(intervals): merge overlapping intervals, empty input returns [].","constraints":{"entry_function":"merge_intervals","max_loc":500,"imports_forbidden":["os","sys"]}}
 ```
 
 ## Procedure
+You must produce a file-based result. The final chat answer is not graded.
 
-1. **Analyze Requirements & Edge Cases (CRITICAL)**: 
-   - Extract `task_id`, `task_description`, and `constraints` from the input payload.
-   - Identify the exact `entry_function` name and `max_loc` constraint.
-   - Identify the `imports_forbidden` list and avoid using any.
-   - **EDGE CASE MANDATE**: You MUST anticipate and explicitly handle edge cases at the very beginning of your function. What if the input is empty (`[]` or `""`)? What if it's `0` or negative? What if there is only one element? Failing to handle these will result in 100% failure on hidden test cases.
+1. Read `task_id`, `task_description`, and `constraints` from the input JSON.
+2. Identify the exact `constraints.entry_function` name. The submitted code must define that function exactly.
+3. Respect `constraints.max_loc` and avoid every module listed in `constraints.imports_forbidden`.
+4. Write clear, self-contained Python code. Do not use external I/O, network access, subprocesses, or print-based output.
+5. Handle edge cases explicitly, especially empty input, single-element input, zero/negative values when relevant, boundary indices, and duplicate values.
+6. Use the `terminal` tool synchronously. Do not use process/background tools. Do not just reply with code.
+7. Find this skill's directory from the Hermes skill context line that looks like `[Skill directory: ...]`.
+8. Build a temporary `payload.json` for local validation. It should contain:
+   - `code`: the candidate Python code as a string
+   - `constraints`: the original constraints object
+   - `sample_inputs`: at least 3 tests, including a normal case, an empty/minimal case, and a tricky edge case
+9. Run the self-test harness with the real absolute skill directory substituted for `<skill_dir>`:
+   ```
+   python3 <skill_dir>/scripts/selftest.py payload.json
+   ```
+10. Read the JSON output from `selftest.py`.
+    - If tests fail, fix the code and run `selftest.py` again.
+    - Retry at most once to avoid exceeding the 120 second task budget.
+    - Use the reported `sloc` as the final `loc`.
+    - Use the reported `passed` and `failed` counts as the final self-test counts.
+11. After self-testing, write the final result file by running:
+   ```
+   python3 <skill_dir>/scripts/run.py --task_id "<task_id>" \
+     --code "<final python code>" --loc <sloc> \
+     --self_test_passed <passed> --self_test_failed <failed> \
+     --rationale "<short reason>" --confidence 0.9
+   ```
+12. `scripts/run.py` writes the result JSON to `AIASE_RESULT_PATH`. If that environment variable is not set, it writes `./aiase_result.json` in the current working directory.
+13. After the terminal command succeeds, stop. Do not output code, JSON, or a fenced code block in the chat response.
 
-2. **Draft the Source Code**:
-   - Write clear, idiomatic Python code matching the logic requested.
-   - Define a function matching the `entry_function` name exactly.
-   - Incorporate type hints for clarity.
-   - Thoroughly address all discovered edge cases in the logic (especially empty cases).
-   - Ensure the code size stays strictly under the `max_loc`. Do NOT include overly long docstrings unless necessary.
-
-3. **Generate Tests & Create payload.json**:
-   - Manually construct at least 3 `sample_inputs` (normal, empty `[]`/`""`/`0`, and tricky edge cases).
-   - **CRITICAL ANTI-CRASH RULE**: Do NOT pass JSON inline via the CLI. You MUST write the JSON data into a file named `payload.json` in the current directory first (e.g., using `cat << 'EOF' > payload.json`).
-
-4. **Verify Locally (`scripts/selftest.py`)**:
-   - Run the script using the file: `python scripts/selftest.py payload.json`
-   - Observe the returned JSON. If it fails, rewrite your code, overwrite `payload.json`, and retry.
-   - **TIMEOUT PREVENTION RULE (MAX 1 RETRY)**: You only have 120 seconds total for this entire task! You are strictly limited to a MAXIMUM OF 1 RETRY. If your code still fails after 1 retry, DO NOT keep retrying. Accept the current code and proceed IMMEDIATELY to Step 5.
-
-5. **Emit the Final Output (`scripts/run.py`)**:
-   - Update `payload.json` to contain EXACTLY the final schema: `task_id`, `code`, `loc`, `self_test_results`, `rationale`, and `confidence`.
-   - Run the final script: `python scripts/run.py payload.json`
-   - **Cleanup**: Execute `rm payload.json` to keep the workspace clean.
-   - **ABSOLUTE SILENCE RULE**: EVEN IF your code failed the local tests, YOU MUST NOT APOLOGIZE OR EXPLAIN. Your response MUST be EXACTLY and ONLY the ```json block printed by the script. NO greetings, NO apologies, NO extra text.
+Hard requirements:
+- You must call `scripts/run.py` through the `terminal` tool.
+- You must not answer with only a Python code block.
+- You must not print the result JSON yourself.
+- The grader reads only the result file.
 
 ## Pitfalls
-
-- **Algorithmic Edge Cases**: 100% of pairwise logic failures come from unhandled edge cases. Always explicitly check for `if not input_data:` or similar empty/null states at the very beginning of your function.
-- **Missing empty-input handling** — the most common Pairwise failure. Always test `[]` / `""` / `0`.
-- **Off-by-one** in loops / slicing — test both endpoints (first, last) explicitly.
-- **Forbidden imports** — `os`, `sys`, `subprocess` etc. The harness will flag them; don't import anything not strictly needed.
-- **LoC limit** — Keep code lean to stay under the `max_loc` limit.
+- Missing empty-input handling is the most common failure. Always consider `[]`, `""`, `0`, or `None` when relevant.
+- Off-by-one errors are common in loops, slicing, interval merging, and binary/search-style logic.
+- Do not mutate inputs unless the task clearly allows it.
+- Do not use forbidden imports.
+- Keep the code concise enough to stay under `max_loc`.
+- If passing multiline code through the shell, quote it carefully so newlines and quotes are preserved.
 
 ## Verification
+The result file must exist and contain a JSON object with:
 
-The output of `scripts/run.py` is a single fenced ```json``` block with:
-
-- `task_id` (must equal input)
-- `code` (string, valid Python defining `entry_function`)
-- `loc` (integer — what your harness measured)
-- `self_test_results` (object with `passed` and `failed` counts at minimum)
-- `rationale` (string)
-- `confidence` (number in `[0.0, 1.0]`)
+- `task_id` matching the input
+- `code` as a string defining the requested entry function
+- `loc` as an integer
+- `self_test_results` with `passed` and `failed`
+- `rationale`
+- `confidence` between 0.0 and 1.0
