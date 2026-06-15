@@ -1,72 +1,83 @@
 ---
 name: bug-hunter-Bigtooth123
-description: Analyzes code for bugs, validates edge cases, and emits strict bug reports.
-version: 1.0.0
+description: Pairwise Bug Hunter. Given code + task, produce a structured bug report and write the result via scripts/run.py (file-based output contract).
+version: 2.0.0
 metadata:
   hermes:
-    tags: [code, python, code-review]
-    category: code
+    tags: [bug, review, pairwise, aiase]
+    category: aiase
+    requires_toolsets: [terminal]
 ---
 
-# Pairwise Track Skill: Bug Hunter
+# bug-hunter (file-based output contract)
 
 ## When to Use
-Triggered when receiving a JSON payload containing a `task_id`, `code` (the Python code to review), and a `task_description`.
+Use this skill when the user invokes `/bug-hunter-Bigtooth123 {json}`.
+The input JSON includes `task_id`, `task_description`, `code`, and may include `constraints` or sample tests.
 
 ## Procedure
-1. **Hunt for Actual Bugs (AGGRESSIVE & TARGETED MODE)**:
-   - The code you receive is HIGHLY LIKELY to contain subtle functional bugs.
-   - **TARGETED CHECKLIST**: You MUST explicitly verify the following classic algorithmic traps:
-     1. **Binary Search Boundaries**: Check `while lo < hi` vs `while lo <= hi`. Check inclusive vs exclusive bounds (`hi = mid` vs `hi = mid - 1`).
-     2. **String/State Parsing**: Trace edge cases manually! Does it handle escaped quotes (like `""` in CSV)? Does it handle empty fields?
-     3. **Off-by-one & Emptiness**: Trace empty inputs (`[]`, `""`), single-element inputs, and loop terminations. Does `[0]` raise IndexError?
-   - If you find ANY logical flaw, you MUST report it. **DO NOT report stylistic issues** (PEP8, etc.).
+You must produce a file-based result. The final chat answer is not graded.
 
-2. **Generate the Bug Report (payload.json)**:
-   - Identify line numbers strictly based on the provided `code` string (1-indexed).
-   - **CRITICAL JSON SAFETY RULE**: You MUST NOT use unescaped double quotes inside your JSON string values! If you need to quote code, use single quotes (e.g., `Change '<' to '<='`). Unescaped double quotes will crash the system.
-   - Write the JSON to `payload.json` using EXACTLY this syntax:
-     ```bash
-     cat << 'EOF' > payload.json
-     {
-       "task_id": "...",
-       "verdict": "buggy", 
-       "bugs": [
-         {
-           "line_start": 4,
-           "line_end": 4,
-           "severity": "high",
-           "type": "off_by_one",
-           "description": "Uses '<' instead of '<=', failing on single-element arrays.",
-           "suggested_fix": "Change 'lo < hi' to 'lo <= hi'."
-         }
-       ],
-       "confidence": 0.90
-     }
-     EOF
-     ```
+1. Read `task_id`, `task_description`, and `code` from the input JSON.
+2. Analyze the code for real functional bugs only. Do not report style, formatting, naming, or subjective maintainability issues.
+3. Check the classic failure modes explicitly:
+   - empty input, single-element input, zero/negative values when relevant
+   - off-by-one loop or boundary errors
+   - binary-search boundary mistakes such as `<` vs `<=`
+   - mutation of inputs when the spec implies a pure result
+   - string parsing edge cases such as empty fields or escaped quotes
+   - wrong handling of duplicates, touching intervals, endpoints, or ordering
+4. If the code is correct for the task, use verdict `"clean"` and an empty `bugs` array.
+5. If the code is buggy, produce one or more bug objects. Each bug must use 1-indexed line numbers from the provided `code` string.
+6. Valid bug object fields:
+   - `line_start`: integer >= 1
+   - `line_end`: integer >= `line_start`
+   - `severity`: one of `critical`, `high`, `medium`, `low`
+   - `type`: one of `off_by_one`, `null_deref`, `type_error`, `logic_error`, `edge_case`, `api_misuse`, `inefficient`, `unhandled_input`
+   - `description`: concrete explanation of the failure
+   - `suggested_fix`: concrete fix, not just "fix the bug"
+7. Use the `terminal` tool synchronously. Do not use process/background tools. Do not just reply with JSON.
+8. Find this skill's directory from the Hermes skill context line that looks like `[Skill directory: ...]`.
+9. Build a temporary `payload.json` containing `task_id`, `verdict`, `bugs`, and `confidence`.
+10. Validate the report shape by running:
+   ```
+   python3 <skill_dir>/scripts/analyze.py payload.json
+   ```
+11. Read the JSON output from `analyze.py`.
+   - If `"passed": true`, continue to the result-writing step.
+   - If `"passed": false`, fix the report and retry once.
+12. Write the final result file by running `scripts/run.py`. Pass `--bugs` as a JSON array string:
+   ```
+   python3 <skill_dir>/scripts/run.py --task_id "<task_id>" \
+     --verdict "buggy" --confidence 0.75 \
+     --bugs '[{"line_start":8,"line_end":8,"severity":"high","type":"edge_case","description":"Empty input reaches intervals[0] and raises IndexError.","suggested_fix":"Add if not intervals: return [] before accessing intervals[0]."}]'
+   ```
+   For clean code, run:
+   ```
+   python3 <skill_dir>/scripts/run.py --task_id "<task_id>" \
+     --verdict "clean" --confidence 0.80 --bugs '[]'
+   ```
+13. `scripts/run.py` writes the result JSON to `AIASE_RESULT_PATH`. If that environment variable is not set, it writes `./aiase_result.json` in the current working directory.
+14. After the terminal command succeeds, stop. Do not output JSON or a fenced code block in the chat response.
 
-3. **Verify Locally (`scripts/analyze.py`)**:
-   - DO NOT modify `scripts/analyze.py`. It already exists.
-   - Run: `python scripts/analyze.py payload.json`
-   - If `"passed": false`, read the error (especially JSON decode errors), correct your string quoting, overwrite `payload.json`, and retry.
-   - **MAX 1 RETRY**: Stop retrying after 1 attempt.
-
-4. **Emit the Final Output (`scripts/run.py`)**:
-   - **CRITICAL TERMINAL RULE**: You MUST use the terminal to run this command. DO NOT just reply with text!
-   - `python scripts/run.py payload.json && rm payload.json`
-   - **ABSOLUTE SILENCE RULE**: Output EXACTLY the printed ```json block. NO extra text.
+Hard requirements:
+- You must call `scripts/analyze.py` through the `terminal` tool before writing the final result.
+- You must call `scripts/run.py` through the `terminal` tool.
+- You must not answer with only a JSON code block.
+- You must not print the result JSON yourself.
+- The grader reads only the result file.
 
 ## Pitfalls
-- **Enum Violations**: You MUST use exact enum strings. 
-  - `type`: ["off_by_one", "null_deref", "type_error", "logic_error", "edge_case", "api_misuse", "inefficient", "unhandled_input"]
-  - `severity`: ["critical", "high", "medium", "low"]
-- **JSON Crashing**: Putting `"` inside a JSON string value breaks the parser. ALWAYS use `'` for inner quotes.
-- **Bypassing Tools**: Replying with the JSON text directly instead of using `cat` and `python` tools will cause an instant 0-score failure.
+- False positives hurt. If the code is clean, report `verdict: clean` with no bugs.
+- `line_start` and `line_end` are 1-indexed.
+- Use exact enum strings for `type` and `severity`.
+- Keep descriptions concise but specific.
+- Be careful when passing JSON through the shell. Use single quotes around the `--bugs` JSON array, and avoid unescaped single quotes inside its string values.
 
 ## Verification
-The final output must be a single fenced ```json``` block containing:
-- `task_id` (string)
-- `verdict` (string, strictly "buggy" or "clean")
-- `bugs` (array)
-- `confidence` (number)
+The result file must exist and contain a JSON object with:
+
+- `task_id` matching the input
+- `verdict` as `"buggy"` or `"clean"`
+- `bugs` as an array
+- `confidence` between 0.0 and 1.0

@@ -1,56 +1,40 @@
 #!/usr/bin/env python3
-import sys
-import json
-import re
+"""bug-hunter / scripts/run.py — file-based 輸出契約入口（原子寫入結果檔）。
+
+⚠️ 自帶 resolve_result_path，不 import aiase_contract（安裝後找不到 repo 根模組）。
+--bugs 傳入一段 JSON 陣列字串。
+"""
+import os, sys, json, argparse
+
+
+def resolve_result_path() -> str:
+    return os.environ.get("AIASE_RESULT_PATH") or os.path.join(os.getcwd(), "aiase_result.json")
+
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(1)
-
-    task_id = "unknown_task"
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task_id", required=True)
+    ap.add_argument("--verdict", required=True, choices=["buggy", "clean"])
+    ap.add_argument("--bugs", default="[]", help="JSON array string of bug objects")
+    ap.add_argument("--confidence", type=float, default=0.5)
+    a = ap.parse_args()
     try:
-        # 第一階段：嘗試粗略抓取 task_id，以防後續解析全盤崩潰
-        with open(sys.argv[1], "r", encoding="utf-8") as f:
-            raw_text = f.read()
-            match = re.search(r'"task_id"\s*:\s*"([^"]+)"', raw_text)
-            if match:
-                task_id = match.group(1)
+        bugs = json.loads(a.bugs)
+        if not isinstance(bugs, list):
+            raise ValueError("bugs must be a JSON array")
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"ERROR: --bugs is not a valid JSON array: {e}", file=sys.stderr)
+        return 2
+    result = {"task_id": a.task_id, "verdict": a.verdict, "bugs": bugs, "confidence": a.confidence}
+    path = resolve_result_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False)
+    os.replace(tmp, path)  # 原子寫入
+    print(f"written ok -> {path}")
+    return 0
 
-        # 第二階段：正規 JSON 解析
-        data = json.loads(raw_text)
-        task_id = str(data.get("task_id", task_id))
-            
-        bugs = []
-        for b in data.get("bugs", []):
-            bugs.append({
-                "line_start": int(b.get("line_start", 1)),
-                "line_end": int(b.get("line_end", 1)),
-                "severity": str(b.get("severity", "medium")),
-                "type": str(b.get("type", "logic_error")),
-                "description": str(b.get("description", "")),
-                "suggested_fix": str(b.get("suggested_fix", ""))
-            })
-            
-        output = {
-            "task_id": task_id,
-            "verdict": str(data.get("verdict", "clean")),
-            "bugs": bugs if data.get("verdict") == "buggy" else [],
-            "confidence": float(data.get("confidence", 1.0))
-        }
-        
-        print("```json")
-        print(json.dumps(output, ensure_ascii=False, indent=2))
-        print("```")
-        
-    except Exception as e:
-        # 如果發生毀滅性錯誤，至少保留 task_id 吐出乾淨的 JSON，避免合約違規
-        error_output = {
-            "task_id": task_id,
-            "verdict": "clean",
-            "bugs": [],
-            "confidence": 0.0
-        }
-        print("```json\n" + json.dumps(error_output, indent=2) + "\n```")
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
