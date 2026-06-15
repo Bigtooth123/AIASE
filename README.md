@@ -73,13 +73,14 @@ hermes skills list   # 應看到 hello-aiase 與你的 text2sql-<github_id> 等
 ### 4. 跑煙霧測試與本地 dev set
 
 ```bash
-# (a) 煙霧測試:hello-aiase 能跑就代表 Hermes ↔ LiteLLM ↔ skill 串得通
-hermes chat --toolsets skills -q '/hello-aiase {"name":"world"}'
+# (a) file-based 煙霧測試:能寫出結果檔就代表 Hermes ↔ LiteLLM ↔ skill ↔ terminal 串得通
+hermes chat --toolsets skills,terminal --yolo -Q -q '/text2sql-<github_id> {"task_id":"smoke_001","question":"List all students.","db_schema":"CREATE TABLE Students (name TEXT);","dialect":"sqlite"}'
+cat aiase_result.json
 
 # (b) 本地 dev set 自測(對你的 Basic skill)
 # 第一次自測前,先在本機產生 Basic dev set 的 SQLite 檔(dbs/*.sqlite 不入版控,需自行生成):
 python dev_set/basic/build_dbs.py
-# 之後就能跑 Basic 自測(run_dev 會在這些 DB 上以 bag equality 比對你的 SQL 與 gold_sql):
+# 之後就能跑 Basic 自測(run_dev 會設定 AIASE_RESULT_PATH,讀結果檔,再以 bag equality 比對你的 SQL 與 gold_sql):
 python run_dev.py --skill text2sql-<github_id> --track basic
 
 # (c) Pairwise(對 reference 對手自測)
@@ -87,7 +88,8 @@ python run_dev.py --skill code-author-<github_id> --track pairwise --role code-a
 python run_dev.py --skill bug-hunter-<github_id>  --track pairwise --role bug-hunter
 ```
 
-`run_dev.py` 會把結果寫進 `dev_run_results/`。
+`run_dev.py` 會把每題 skill 產出的結果檔放在 `/tmp/aiase_dev_*/` 或 `/tmp/aiase_dev_pairwise_*/`,
+並把彙整報告寫進 `dev_run_results/`。
 
 ---
 
@@ -97,7 +99,7 @@ python run_dev.py --skill bug-hunter-<github_id>  --track pairwise --role bug-hu
 .
 ├── README.md                              ← 你正在看
 ├── requirements.txt                       ← 本地 dev 用,radon/pytest/PyYAML
-├── run_dev.py                             ← 本地自測:驅動 hermes chat -q + 比對
+├── run_dev.py                             ← 本地自測:驅動 hermes chat -q、讀結果檔 + 比對
 ├── verify_repo.py                         ← 繳交前自我檢查
 ├── PAIRWISE_ROLE.md                       ← 必交,宣告 Pairwise 角色
 ├── OPEN_TRACK.md                          ← 必交,Open Track 七區塊宣告
@@ -158,11 +160,11 @@ python verify_repo.py --github-id <your_github_id>
 ## 重要規則(摘要,以規格書為準)
 
 1. **不用 MCP**:本地確定性 helper 一律放 `scripts/`,不可以額外起 MCP server。
-2. **輸出契約**:每個 skill 的最後一個動作 = 一段 ```` ```json ```` fenced block。多段時評分器只取最後一段。
+2. **輸出契約**:每個 skill 必須執行 `scripts/run.py` 寫入結果檔。結果檔路徑優先讀 `AIASE_RESULT_PATH`,未設定時 fallback 到 `./aiase_result.json`。評分器讀檔,不看對話輸出。
 3. **無外網**:評分環境無外網;只允許課程的 LiteLLM Gateway。
 4. **無絕對路徑**:`/Users/...`、`C:\Users\...`、`/home/<name>/...` 全部禁止。
 5. **dependency pin 版本**:`scripts/requirements.txt` 必須 pin 版本。
-6. **task_id**:輸入有 `task_id`,輸出的 `task_id` 必須完全相同。
+6. **task_id**:輸入有 `task_id`,結果檔中的 `task_id` 必須完全相同。
 7. **model-agnostic**:評分模型為 held-out,別寫死在某顆模型的脾氣上。
 
 ---
@@ -173,4 +175,3 @@ python verify_repo.py --github-id <your_github_id>
 2. 基礎穩了再切 `gemini-2.5-flash` 驗一輪跨模型不退步(計入 2 美元)。
 3. `claude-haiku-4-5` 是 held-out,**開發期取不到**(別賭它的脾氣)。
 4. 多用 `run_dev.py` —— dev set 含答案,是你唯一可靠的自我檢驗工具。
-

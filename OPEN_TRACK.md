@@ -8,15 +8,16 @@ skills/open-netpath-Bigtooth123/
 評分環境可以透過以下 `hermes chat -q` 指令呼叫，以下提供 3 個 Public Scenarios 供測試：
 
 **情境 A (允許的 Web 流量)：**
-`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_001", "description": "外部使用者 8.8.8.8 想要存取我們的網頁伺服器 192.168.1.10 的 HTTPS 服務。"}'`
+`hermes chat --toolsets skills,terminal --yolo -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_001", "description": "外部使用者 8.8.8.8 想要存取我們的網頁伺服器 192.168.1.10 的 HTTPS 服務。"}'`
 
 **情境 B (被阻擋的 SSH 流量)：**
-`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_002", "description": "192.168.1.10 試圖透過 port 22 連線至資料庫 10.0.0.5"}'`
+`hermes chat --toolsets skills,terminal --yolo -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_002", "description": "192.168.1.10 試圖透過 port 22 連線至資料庫 10.0.0.5"}'`
 
 **情境 C (允許的特定內部資料庫連線)：**
-`hermes chat --toolsets skills,terminal -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_003", "description": "我的 API 伺服器 192.168.1.50 需要透過 MySQL 預設 port 連到 DB 10.0.0.5"}'`
+`hermes chat --toolsets skills,terminal --yolo -Q -q '/open-netpath-Bigtooth123 {"task_id": "diag_003", "description": "我的 API 伺服器 192.168.1.50 需要透過 MySQL 預設 port 連到 DB 10.0.0.5"}'`
 
-預期輸出 JSON 範例：
+新版 file-based 契約下，結果會寫入 `AIASE_RESULT_PATH` 指定的檔案；評分器讀檔，不看對話輸出。
+預期結果檔 JSON 範例：
 ```json
 {
   "task_id": "diag_001",
