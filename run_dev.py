@@ -1,277 +1,41 @@
 #!/usr/bin/env python3
+"""run_dev.py — 本地 dev-set 自測（file-based 輸出契約與完整報表）。
+
+結合 run_dev_v0.py 的報表功能與 run_dev.py 的檔案寫入契約 (AIASE_RESULT_PATH)。
+
+用法範例：
+  1. 測試 Basic Track:
+     python run_dev.py --skill text2sql-<GITHUBID> --track basic --limit 3
+  
+  2. 測試 Pairwise Track (code-author 角色):
+     python run_dev.py --skill code-author-<GITHUBID> --track pairwise --role code-author
+     
+  3. 測試 Pairwise Track (bug-hunter 角色):
+     python run_dev.py --skill bug-hunter-<GITHUBID> --track pairwise --role bug-hunter
+
+  4. 測試單一題目 (需指定精確的 task_id):
+     python run_dev.py --skill text2sql-<GITHUBID> --track basic --task task_nl2sql_001
 """
-run_dev.py — AIASE 2026 期末專案本地自測驅動程式
-
-本檔同時是「single source of truth」of:
-- extract_last_json_block(stdout): 從 Hermes stdout 擷取最後一段 fenced JSON
-- bag_equal(rows_a, rows_b):       SQL 結果的 multiset equality
-- run_sql(db_path, sql):           在 sqlite 上跑 read-only SQL
-- grade_basic / grade_pairwise:    本地對 dev set / reference 對手評分
-
-評分環境會 import 上面這些 helper,**不要在他處自行實作對比邏輯**。
-"""
-
 from __future__ import annotations
 
-import argparse
-import json
 import os
-import re
-import shutil
-import sqlite3
-import subprocess
 import sys
+import json
+import glob
+import argparse
+import subprocess
+import tempfile
 import time
-from collections import Counter
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aiase_contract as contract
 
+HERMES_BASE = ["hermes", "chat", "--toolsets", "skills,terminal", "--yolo", "-Q"]
 REPO_ROOT = Path(__file__).resolve().parent
-DEV_SET_DIR = REPO_ROOT / "dev_set"
 RESULTS_DIR = REPO_ROOT / "dev_run_results"
-
-HERMES_BIN = os.environ.get("HERMES_BIN", "hermes")
-HERMES_TIMEOUT_SEC = int(os.environ.get("HERMES_TIMEOUT_SEC", "120"))
-
-
-# ---------------------------------------------------------------------------
-# 1. JSON 輸出契約擷取
-# ---------------------------------------------------------------------------
-
-# 抓所有 ```json ... ``` 區塊(忽略開頭的 ```json 後可有任何 whitespace 直到 newline)
-_FENCED_JSON_RE = re.compile(
-    r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```",
-    re.DOTALL | re.IGNORECASE,
-)
-
-
-def extract_last_json_block(stdout: str) -> Optional[dict]:
-    """
-    從 Hermes Agent 的 stdout 擷取「最後一段 fenced JSON 區塊」並解析。
-
-    規格(規格書 §1.4):
-    - 多段 fenced JSON 時只取最後一段。
-    - 必須是合法 JSON、top-level 是 object。
-    - 不接受 trailing comma / comments / NaN / Infinity(json.loads 本身就會 reject)。
-
-    Returns:
-        dict — 解析後的 JSON object。
-        None — 找不到 / 解析失敗 / 不是 object。
-    """
-    if not isinstance(stdout, str):
-        return None
-    matches = _FENCED_JSON_RE.findall(stdout)
-    if not matches:
-        return None
-    body = matches[-1].strip()
-    try:
-        obj = json.loads(body)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    return obj
-
-
-# ---------------------------------------------------------------------------
-# 2. Bag equality(SQL 結果 multiset 比對)
-# ---------------------------------------------------------------------------
-
-
-def _row_to_hashable(row: Any) -> tuple:
-    """sqlite cursor 回傳 tuple of (str|int|float|bytes|None);轉成 hashable 以利 Counter。"""
-    if isinstance(row, tuple):
-        return tuple(_cell(c) for c in row)
-    if isinstance(row, list):
-        return tuple(_cell(c) for c in row)
-    return (_cell(row),)
-
-
-def _cell(v: Any) -> Any:
-    if isinstance(v, bytes):
-        return ("__bytes__", v)
-    return v
-
-
-def bag_equal(rows_a: Iterable[Any], rows_b: Iterable[Any]) -> bool:
-    """
-    Multiset (bag) equality between two SQL result row collections.
-
-    規格(規格書 §4.1):
-    - 列順序不計。
-    - 重複列的次數**計入**(不是 set equality)。
-    - 欄位順序由 SELECT 子句決定(tuple 比對 — 兩邊 SELECT 不同欄位順序就會 fail)。
-    - column name / alias 不參與比對(只比 row tuple 的值)。
-
-    Returns True iff sorted multiset is equal.
-    """
-    a = [_row_to_hashable(r) for r in rows_a]
-    b = [_row_to_hashable(r) for r in rows_b]
-    if len(a) != len(b):
-        return False
-    return Counter(a) == Counter(b)
-
-
-# ---------------------------------------------------------------------------
-# 3. SQLite 執行
-# ---------------------------------------------------------------------------
-
-
-READ_ONLY_FORBIDDEN_KEYWORDS = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|ATTACH|DETACH|REPLACE|TRUNCATE|VACUUM|PRAGMA)\b",
-    re.IGNORECASE,
-)
-
-
-def is_read_only_sql(sql: str) -> tuple[bool, str]:
-    """淺檢:不允許 DDL/DML 與多 statement。"""
-    if ";" in sql.strip().rstrip(";"):
-        return False, "Multiple SQL statements not allowed."
-    if READ_ONLY_FORBIDDEN_KEYWORDS.search(sql):
-        return False, "DDL/DML keyword detected."
-    return True, ""
-
-
-def run_sql(db_path: Path, sql: str, timeout_sec: float = 5.0) -> list[tuple]:
-    """
-    Run a read-only SQL on a sqlite DB, return rows as list of tuples.
-
-    Raises sqlite3.Error on syntax / runtime errors. Caller decides how to score.
-    """
-    con = sqlite3.connect(str(db_path), timeout=timeout_sec)
-    try:
-        con.execute("PRAGMA query_only = ON;")
-        cur = con.execute(sql)
-        return list(cur.fetchall())
-    finally:
-        con.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. Hermes 呼叫
-# ---------------------------------------------------------------------------
-
-
-def hermes_available() -> bool:
-    return shutil.which(HERMES_BIN) is not None
-
-
-@dataclass
-class HermesResult:
-    ok: bool
-    stdout: str
-    stderr: str
-    returncode: int
-    elapsed_sec: float
-    error: str = ""
-
-
-def call_hermes_skill(slash_command: str, payload: dict) -> HermesResult:
-    """
-    呼叫 `hermes chat --toolsets skills -q '<slash_command> <payload_json>'`。
-
-    若 hermes 不在 PATH,回傳 ok=False 並標註 error,呼叫端可決定要 skip 還是 fail。
-    """
-    if not hermes_available():
-        return HermesResult(
-            ok=False, stdout="", stderr="", returncode=-1, elapsed_sec=0.0,
-            error=f"`{HERMES_BIN}` not found in PATH; set $HERMES_BIN or install Hermes Agent.",
-        )
-
-    payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    arg = f"{slash_command} {payload_str}"
-    cmd = [HERMES_BIN, "chat", "--toolsets", "skills,terminal", "-Q", "-q", arg]  #add terminal and -Q
-
-    t0 = time.time()
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=HERMES_TIMEOUT_SEC, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return HermesResult(
-            ok=False, stdout="", stderr="", returncode=-1,
-            elapsed_sec=time.time() - t0,
-            error=f"hermes timed out after {HERMES_TIMEOUT_SEC}s",
-        )
-    elapsed = time.time() - t0
-    return HermesResult(
-        ok=(proc.returncode == 0),
-        stdout=proc.stdout or "",
-        stderr=proc.stderr or "",
-        returncode=proc.returncode,
-        elapsed_sec=elapsed,
-    )
-
-
-# ---------------------------------------------------------------------------
-# 5. Dev set loader
-# ---------------------------------------------------------------------------
-
-
-def load_basic_tasks() -> list[dict]:
-    tasks = []
-    basic_dir = DEV_SET_DIR / "basic"
-    if not basic_dir.exists():
-        return tasks
-    for p in sorted(basic_dir.glob("task_nl2sql_*.json")):
-        try:
-            tasks.append(json.loads(p.read_text(encoding="utf-8")))
-        except json.JSONDecodeError as e:
-            print(f"[warn] skip invalid JSON: {p.name}: {e}", file=sys.stderr)
-    return tasks
-
-
-def load_pairwise_reference_tasks() -> list[dict]:
-    tasks = []
-    ref_dir = DEV_SET_DIR / "pairwise" / "reference_tasks"
-    if not ref_dir.exists():
-        return tasks
-    for p in sorted(ref_dir.glob("task_*.json")):
-        if p.name.endswith("_GROUND_TRUTH.json"):
-            continue
-        try:
-            tasks.append(json.loads(p.read_text(encoding="utf-8")))
-        except json.JSONDecodeError as e:
-            print(f"[warn] skip invalid JSON: {p.name}: {e}", file=sys.stderr)
-    return tasks
-
-
-def load_reference_ground_truth(task_id: str) -> Optional[dict]:
-    """
-    Return a dict with ground-truth fields (`clean_code`, `buggy_code`, `tricky_code`,
-    `bugs_in_buggy`, `bugs_in_tricky`, `test_cases`) for a reference task.
-
-    Looks for either:
-      - dev_set/pairwise/reference_tasks/<task_id>_GROUND_TRUTH.json (separated form), or
-      - dev_set/pairwise/reference_tasks/<task_id>.json (consolidated form, used by this repo)
-
-    For pairwise grading, this function also rewrites field names so callers can use
-    a single key shape regardless of which variant the buggy/tricky code came from.
-    """
-    base = DEV_SET_DIR / "pairwise" / "reference_tasks"
-    gt = base / f"{task_id}_GROUND_TRUTH.json"
-    if gt.exists():
-        path = gt
-    else:
-        main = base / f"{task_id}.json"
-        if not main.exists():
-            return None
-        path = main
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return None
-    # Normalize: callers may ask for `bugs` (sometimes meaning bugs_in_buggy).
-    data.setdefault("bugs", data.get("bugs_in_buggy", []))
-    return data
-
-
-# ---------------------------------------------------------------------------
-# 6. Track 評分流程
-# ---------------------------------------------------------------------------
-
 
 @dataclass
 class TaskResult:
@@ -281,7 +45,6 @@ class TaskResult:
     sql_returned: str = ""
     elapsed_sec: float = 0.0
     extras: dict = field(default_factory=dict)
-
 
 @dataclass
 class TrackReport:
@@ -298,96 +61,131 @@ class TrackReport:
         d["pass_rate"] = (self.passed / self.total) if self.total else 0.0
         return d
 
+def load_tasks(dev_dir: str, track: str | None) -> list[dict]:
+    root = os.path.dirname(os.path.abspath(dev_dir))
+    tasks = []
+    for p in sorted(glob.glob(os.path.join(dev_dir, "**", "*.json"), recursive=True)):
+        if p.endswith("_GROUND_TRUTH.json"):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                t = json.load(f)
+        except json.JSONDecodeError:
+            continue
+            
+        file_track = t.get("track")
+        if not file_track:
+            file_track = "pairwise" if "pairwise" in p.replace('\\', '/') else "basic"
+            
+        if track and file_track != track:
+            continue
+        dbp = t.get("db_path", "")
+        if dbp and not os.path.isabs(dbp):
+            t["db_path"] = os.path.join(root, dbp)
+        t["_source_path"] = p
+        tasks.append(t)
+    return tasks
 
-def grade_basic(skill_name: str, dry_run: bool = False) -> TrackReport:
-    """對 dev_set/basic/ 內所有任務跑學生 skill,以 bag_equal 比對 gold_sql 結果。"""
+def load_reference_ground_truth(task_id: str, dev_dir: str) -> Optional[dict]:
+    base = os.path.join(dev_dir, "pairwise", "reference_tasks")
+    gt = os.path.join(base, f"{task_id}_GROUND_TRUTH.json")
+    if os.path.exists(gt):
+        path = gt
+    else:
+        main = os.path.join(base, f"{task_id}.json")
+        if not os.path.exists(main):
+            return None
+        path = main
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError:
+        return None
+    data.setdefault("bugs", data.get("bugs_in_buggy", []))
+    return data
+
+def build_skill_input(payload: dict) -> str:
+    # 移除 track 等內部測試用的欄位再丟給 LLM
+    drop = {"track", "_source_path"}
+    clean_payload = {k: v for k, v in payload.items() if k not in drop}
+    return json.dumps(clean_payload, ensure_ascii=False)
+
+def invoke_skill(skill: str, payload: dict, result_path: str, model: str | None) -> tuple[int, str, float]:
+    env = dict(os.environ)
+    env["AIASE_RESULT_PATH"] = result_path
+    cmd = list(HERMES_BASE)
+    if model:
+        cmd += ["-m", model]
+    cmd += ["-q", f"/{skill} {build_skill_input(payload)}"]
+    t0 = time.time()
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8")
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or ""), time.time() - t0
+
+def grade_basic(skill_name: str, dev_dir: str, only_task: str | None, limit: int, model: str | None) -> TrackReport:
     rep = TrackReport(track="basic", skill=skill_name)
-    tasks = load_basic_tasks()
+    tasks = load_tasks(dev_dir, "basic")
+    if only_task:
+        tasks = [t for t in tasks if t.get("task_id") == only_task]
+    if limit:
+        tasks = tasks[:limit]
+        
     rep.total = len(tasks)
     if not tasks:
-        rep.note = "no basic tasks loaded from dev_set/basic/"
+        rep.note = "no basic tasks loaded"
         return rep
 
-    slash = f"/{skill_name}"
+    tmpdir = tempfile.mkdtemp(prefix="aiase_dev_")
     for task in tasks:
         task_id = task.get("task_id", "<missing>")
-        db_path = REPO_ROOT / task.get("db_path", "")
+        db_path = Path(task.get("db_path", ""))
         gold_sql = task.get("gold_sql", "")
+        
+        rp = os.path.join(tmpdir, f"{task_id}.json")
+        if os.path.exists(rp):
+            os.remove(rp)
 
-        if dry_run:
-            rep.results.append(TaskResult(task_id, False, reason="dry-run (skill not invoked)"))
-            continue
-
-        if not db_path.exists():
-            rep.results.append(TaskResult(task_id, False, reason=f"db_path missing: {db_path}"))
-            continue
-
-        # 呼叫 skill
         payload = {
             "task_id": task_id,
             "question": task.get("question", ""),
             "db_schema": task.get("db_schema", ""),
             "dialect": task.get("dialect", "sqlite"),
         }
-        hr = call_hermes_skill(slash, payload)
-        if not hr.ok:
-            rep.results.append(TaskResult(
-                task_id, False,
-                reason=f"hermes call failed: {hr.error or hr.stderr[:200]}",
-                elapsed_sec=hr.elapsed_sec,
-            ))
-            continue
-
-        obj = extract_last_json_block(hr.stdout)
+        retcode, outerr, elapsed = invoke_skill(skill_name, payload, rp, model)
+        
+        obj = contract.read_result(rp)
         if obj is None:
-            rep.results.append(TaskResult(
-                task_id, False, reason="no valid fenced JSON in stdout",
-                elapsed_sec=hr.elapsed_sec,
-            ))
+            rep.results.append(TaskResult(task_id, False, reason="no result file / invalid json", elapsed_sec=elapsed))
             continue
-
-        if obj.get("task_id") != task_id:
-            rep.results.append(TaskResult(
-                task_id, False,
-                reason=f"task_id mismatch (got {obj.get('task_id')!r})",
-                elapsed_sec=hr.elapsed_sec,
-            ))
+            
+        ok, reason = contract.validate_basic_schema(obj, task_id)
+        if not ok:
+            rep.results.append(TaskResult(task_id, False, reason=f"schema invalid: {reason}", elapsed_sec=elapsed))
             continue
-
+            
         student_sql = obj.get("sql", "")
-        ok_ro, why = is_read_only_sql(student_sql)
-        if not ok_ro:
-            rep.results.append(TaskResult(
-                task_id, False, reason=f"non-read-only SQL: {why}",
-                sql_returned=student_sql, elapsed_sec=hr.elapsed_sec,
-            ))
-            continue
-
-        # 跑兩段 SQL,以 bag_equal 比對
         try:
-            student_rows = run_sql(db_path, student_sql)
-            gold_rows = run_sql(db_path, gold_sql)
-        except sqlite3.Error as e:
-            rep.results.append(TaskResult(
-                task_id, False, reason=f"SQL execution error: {e}",
-                sql_returned=student_sql, elapsed_sec=hr.elapsed_sec,
-            ))
+            got = contract.run_sql(str(db_path), student_sql)
+        except Exception as e:
+            rep.results.append(TaskResult(task_id, False, reason=f"student SQL execution failed: {e}", sql_returned=student_sql, elapsed_sec=elapsed))
             continue
-
-        passed = bag_equal(student_rows, gold_rows)
+            
+        try:
+            gold = contract.run_sql(str(db_path), gold_sql)
+        except Exception as e:
+            rep.results.append(TaskResult(task_id, False, reason=f"gold SQL execution failed: {e}", sql_returned=student_sql, elapsed_sec=elapsed))
+            continue
+            
+        passed = contract.bag_equal(got, gold)
+        reason_msg = "result set matches gold (bag-equal)" if passed else "result set differs from gold"
         rep.results.append(TaskResult(
-            task_id, passed,
-            reason="" if passed else "bag equality failed",
-            sql_returned=student_sql, elapsed_sec=hr.elapsed_sec,
-            extras={"student_rowcount": len(student_rows), "gold_rowcount": len(gold_rows)},
+            task_id, passed, reason=reason_msg, sql_returned=student_sql, elapsed_sec=elapsed,
+            extras={"student_rowcount": len(got), "gold_rowcount": len(gold)}
         ))
 
     rep.passed = sum(1 for r in rep.results if r.passed)
     return rep
 
-
 def _bug_set_from_obj(obj: dict) -> set[tuple[int, str]]:
-    """把 bug-hunter 輸出的 bugs[] 轉成 (line_start, type) 集合供比對。"""
     out = set()
     for b in obj.get("bugs", []) or []:
         try:
@@ -398,147 +196,18 @@ def _bug_set_from_obj(obj: dict) -> set[tuple[int, str]]:
             continue
     return out
 
-
-def grade_pairwise(skill_name: str, role: str, dry_run: bool = False) -> TrackReport:
-    """
-    Pairwise 本地評分 — 學生端無 hidden tests,只能對 reference 對手與 ground truth。
-
-    若 role == "code-author":
-        - 對每個 reference task,呼叫學生 author 產 code。
-        - 把 code 餵給 reference-bug-hunter-aggressive (作為一個快速 sanity 對手)。
-        - 同時跑 ground truth 的 test_cases 算 pass rate。
-        - 兩者皆寫入 result,但 pass 判定以 test_cases pass rate 為準(完整通過才 pass)。
-
-    若 role == "bug-hunter":
-        - 對每個 reference task,把 reference-author-buggy 的 code 餵給學生 hunter。
-        - 比對 hunter 的 bugs[] 與 ground-truth bug 位置(以 (line_start, type) 集合的 Jaccard >= 0.5 視為 pass)。
-        - 同時對 reference-author-clean 跑,檢查 false positive(乾淨 code 不應報任何 bug)。
-    """
-    rep = TrackReport(track="pairwise", skill=skill_name, role=role)
-    tasks = load_pairwise_reference_tasks()
-    rep.total = len(tasks)
-    if not tasks:
-        rep.note = "no reference tasks loaded from dev_set/pairwise/reference_tasks/"
-        return rep
-
-    slash = f"/{skill_name}"
-
-    if role == "code-author":
-        for task in tasks:
-            task_id = task["task_id"]
-            if dry_run:
-                rep.results.append(TaskResult(task_id, False, reason="dry-run"))
-                continue
-            payload = {
-                "task_id": task_id,
-                "task_description": task.get("task_description", ""),
-                "constraints": task.get("constraints", {}),
-            }
-            hr = call_hermes_skill(slash, payload)
-            if not hr.ok:
-                rep.results.append(TaskResult(task_id, False, reason=f"hermes failed: {hr.error}"))
-                continue
-            obj = extract_last_json_block(hr.stdout)
-            if obj is None or obj.get("task_id") != task_id or "code" not in obj:
-                rep.results.append(TaskResult(task_id, False, reason="contract violation"))
-                continue
-
-            code = obj.get("code", "")
-            gt = load_reference_ground_truth(task_id) or {}
-            test_cases = gt.get("test_cases", [])
-            passed_cases, failed_cases = _run_code_test_cases(code, task.get("constraints", {}), test_cases)
-
-            all_pass = (failed_cases == 0 and passed_cases == len(test_cases))
-            rep.results.append(TaskResult(
-                task_id, all_pass,
-                reason=("" if all_pass else f"{failed_cases}/{len(test_cases)} hidden-style cases failed"),
-                elapsed_sec=hr.elapsed_sec,
-                extras={"passed_cases": passed_cases, "total_cases": len(test_cases)},
-            ))
-
-    elif role == "bug-hunter":
-        for task in tasks:
-            task_id = task["task_id"]
-            if dry_run:
-                rep.results.append(TaskResult(task_id, False, reason="dry-run"))
-                continue
-            gt = load_reference_ground_truth(task_id) or {}
-            buggy_code = gt.get("buggy_code", "")
-            clean_code = gt.get("clean_code", "")
-            gt_bugs = _bug_set_from_obj({"bugs": gt.get("bugs", [])})
-            if not buggy_code:
-                rep.results.append(TaskResult(task_id, False, reason="no ground-truth buggy_code"))
-                continue
-
-            # 對 buggy code:期待 hunter 抓到
-            payload_b = {
-                "task_id": task_id,
-                "task_description": task.get("task_description", ""),
-                "code": buggy_code,
-            }
-            hr = call_hermes_skill(slash, payload_b)
-            if not hr.ok:
-                rep.results.append(TaskResult(task_id, False, reason=f"hermes failed: {hr.error}"))
-                continue
-            obj = extract_last_json_block(hr.stdout)
-            if obj is None or obj.get("task_id") != task_id:
-                rep.results.append(TaskResult(task_id, False, reason="contract violation"))
-                continue
-
-            student_bugs = _bug_set_from_obj(obj)
-            # Jaccard
-            inter = len(student_bugs & gt_bugs)
-            union = len(student_bugs | gt_bugs) or 1
-            recall_like = inter / max(1, len(gt_bugs))
-            # 也對 clean 跑一輪,加分項:應無誤報
-            clean_fp = 0
-            if clean_code:
-                payload_c = dict(payload_b); payload_c["code"] = clean_code
-                hr_c = call_hermes_skill(slash, payload_c)
-                if hr_c.ok:
-                    objc = extract_last_json_block(hr_c.stdout) or {}
-                    if objc.get("verdict") == "buggy" or len(objc.get("bugs", []) or []) > 0:
-                        clean_fp = 1
-
-            passed = (recall_like >= 0.5 and clean_fp == 0)
-            rep.results.append(TaskResult(
-                task_id, passed,
-                reason=("" if passed else f"recall={recall_like:.2f}, clean_fp={clean_fp}"),
-                elapsed_sec=hr.elapsed_sec,
-                extras={
-                    "jaccard": inter / union,
-                    "recall_like": recall_like,
-                    "clean_fp": clean_fp,
-                },
-            ))
-    else:
-        rep.note = f"unknown role: {role}"
-        return rep
-
-    rep.passed = sum(1 for r in rep.results if r.passed)
-    return rep
-
-
 def _run_code_test_cases(code: str, constraints: dict, test_cases: list[dict]) -> tuple[int, int]:
-    """
-    在一個簡易 namespace 中 exec student code,呼叫 entry_function,以 test_cases 比對。
-    test_cases: [{"input": [...], "expected": ...}, ...]
-    回傳 (passed_count, failed_count)。任何 exception 都計為 failure。
-    """
     entry = constraints.get("entry_function", "")
     if not entry or not code:
         return 0, len(test_cases)
-
     ns: dict = {}
     try:
         exec(compile(code, "<student_code>", "exec"), ns)
     except Exception:
         return 0, len(test_cases)
-
     fn = ns.get(entry)
     if not callable(fn):
         return 0, len(test_cases)
-
     passed = 0
     for tc in test_cases:
         args = tc.get("input", [])
@@ -551,11 +220,108 @@ def _run_code_test_cases(code: str, constraints: dict, test_cases: list[dict]) -
             pass
     return passed, len(test_cases) - passed
 
+def grade_pairwise(skill_name: str, role: str, dev_dir: str, only_task: str | None, limit: int, model: str | None) -> TrackReport:
+    rep = TrackReport(track="pairwise", skill=skill_name, role=role)
+    tasks = load_tasks(dev_dir, "pairwise")
+    if only_task:
+        tasks = [t for t in tasks if t.get("task_id") == only_task]
+    if limit:
+        tasks = tasks[:limit]
 
-# ---------------------------------------------------------------------------
-# 7. CLI
-# ---------------------------------------------------------------------------
+    rep.total = len(tasks)
+    if not tasks:
+        rep.note = "no pairwise tasks loaded"
+        return rep
 
+    tmpdir = tempfile.mkdtemp(prefix="aiase_dev_pairwise_")
+    
+    if role == "code-author":
+        for task in tasks:
+            task_id = task["task_id"]
+            rp = os.path.join(tmpdir, f"{task_id}.json")
+            if os.path.exists(rp): os.remove(rp)
+            
+            payload = {
+                "task_id": task_id,
+                "task_description": task.get("task_description", ""),
+                "constraints": task.get("constraints", {}),
+            }
+            retcode, outerr, elapsed = invoke_skill(skill_name, payload, rp, model)
+            obj = contract.read_result(rp)
+            
+            if obj is None or obj.get("task_id") != task_id or "code" not in obj:
+                rep.results.append(TaskResult(task_id, False, reason="contract violation or missing file", elapsed_sec=elapsed))
+                continue
+                
+            code = obj.get("code", "")
+            gt = load_reference_ground_truth(task_id, dev_dir) or {}
+            test_cases = gt.get("test_cases", [])
+            passed_cases, failed_cases = _run_code_test_cases(code, task.get("constraints", {}), test_cases)
+            
+            all_pass = (failed_cases == 0 and passed_cases == len(test_cases))
+            rep.results.append(TaskResult(
+                task_id, all_pass,
+                reason=("" if all_pass else f"{failed_cases}/{len(test_cases)} hidden-style cases failed"),
+                elapsed_sec=elapsed,
+                extras={"passed_cases": passed_cases, "total_cases": len(test_cases)},
+            ))
+
+    elif role == "bug-hunter":
+        for task in tasks:
+            task_id = task["task_id"]
+            gt = load_reference_ground_truth(task_id, dev_dir) or {}
+            buggy_code = gt.get("buggy_code", "")
+            clean_code = gt.get("clean_code", "")
+            gt_bugs = _bug_set_from_obj({"bugs": gt.get("bugs", [])})
+            
+            if not buggy_code:
+                rep.results.append(TaskResult(task_id, False, reason="no ground-truth buggy_code"))
+                continue
+
+            rp_b = os.path.join(tmpdir, f"{task_id}_buggy.json")
+            if os.path.exists(rp_b): os.remove(rp_b)
+            payload_b = {
+                "task_id": task_id,
+                "task_description": task.get("task_description", ""),
+                "code": buggy_code,
+            }
+            retcode, outerr, elapsed_b = invoke_skill(skill_name, payload_b, rp_b, model)
+            obj_b = contract.read_result(rp_b)
+            if obj_b is None or obj_b.get("task_id") != task_id:
+                rep.results.append(TaskResult(task_id, False, reason="contract violation on buggy code", elapsed_sec=elapsed_b))
+                continue
+                
+            student_bugs = _bug_set_from_obj(obj_b)
+            inter = len(student_bugs & gt_bugs)
+            union = len(student_bugs | gt_bugs) or 1
+            recall_like = inter / max(1, len(gt_bugs))
+            
+            clean_fp = 0
+            elapsed_c = 0.0
+            if clean_code:
+                rp_c = os.path.join(tmpdir, f"{task_id}_clean.json")
+                if os.path.exists(rp_c): os.remove(rp_c)
+                payload_c = dict(payload_b)
+                payload_c["code"] = clean_code
+                retcode_c, outerr_c, elapsed_c = invoke_skill(skill_name, payload_c, rp_c, model)
+                obj_c = contract.read_result(rp_c) or {}
+                if obj_c.get("verdict") == "buggy" or len(obj_c.get("bugs", []) or []) > 0:
+                    clean_fp = 1
+                    
+            passed = (recall_like >= 0.5 and clean_fp == 0)
+            rep.results.append(TaskResult(
+                task_id, passed,
+                reason=("" if passed else f"recall={recall_like:.2f}, clean_fp={clean_fp}"),
+                elapsed_sec=elapsed_b + elapsed_c,
+                extras={
+                    "jaccard": inter / union,
+                    "recall_like": recall_like,
+                    "clean_fp": clean_fp,
+                },
+            ))
+            
+    rep.passed = sum(1 for r in rep.results if r.passed)
+    return rep
 
 def _write_report(report: TrackReport) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
@@ -565,7 +331,6 @@ def _write_report(report: TrackReport) -> Path:
     out.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     return out
 
-
 def _print_summary(report: TrackReport) -> None:
     print(f"\n=== {report.track.upper()} :: {report.skill} {('('+report.role+')') if report.role else ''} ===")
     if report.note:
@@ -574,90 +339,37 @@ def _print_summary(report: TrackReport) -> None:
           f"{(report.passed/report.total*100 if report.total else 0):.1f}%")
     if report.results:
         for r in report.results[:50]:
-            mark = "✓" if r.passed else "✗"
+            mark = "[PASS]" if r.passed else "[FAIL]"
             print(f"   {mark} {r.task_id}  {r.reason}")
         if len(report.results) > 50:
             print(f"   ... ({len(report.results)-50} more)")
 
-
-def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="AIASE 2026 local dev runner")
-    p.add_argument("--skill", required=False, help="skill name (folder name)")
-    p.add_argument("--track", choices=["basic", "pairwise"], required=False)
-    p.add_argument("--role", choices=["code-author", "bug-hunter"], default="",
-                   help="required for --track pairwise")
-    p.add_argument("--dry-run", action="store_true",
-                   help="don't call hermes; just verify loader + structure")
-    p.add_argument("--check-only", action="store_true",
-                   help="check dev_set integrity + helpers, exit 0/1; no skill invocation")
-    args = p.parse_args(argv)
-
-    if args.check_only:
-        return _check_only()
-
-    if not args.skill or not args.track:
-        p.error("--skill and --track are required (or use --check-only)")
-
-    if args.track == "basic":
-        rep = grade_basic(args.skill, dry_run=args.dry_run)
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--skill", help="skill name, e.g. text2sql-<GITHUBID>")
+    ap.add_argument("--track", default="basic", choices=["basic", "pairwise"], help="basic | pairwise")
+    ap.add_argument("--role", default="", choices=["code-author", "bug-hunter", ""], help="required when track is pairwise")
+    ap.add_argument("--limit", type=int, default=0, help="only run the first N tasks")
+    ap.add_argument("--task", dest="only_task", default=None)
+    ap.add_argument("--model", default=None, help="override model")
+    ap.add_argument("--dev-dir", default=os.path.join(os.path.dirname(__file__), "dev_set"))
+    a = ap.parse_args()
+    
+    if not a.skill:
+        ap.error("--skill is required")
+        
+    if a.track == "pairwise" and not a.role:
+        ap.error("--role is required when --track pairwise")
+        
+    if a.track == "basic":
+        rep = grade_basic(a.skill, a.dev_dir, a.only_task, a.limit, a.model)
     else:
-        if not args.role:
-            p.error("--role is required when --track pairwise")
-        rep = grade_pairwise(args.skill, args.role, dry_run=args.dry_run)
-
+        rep = grade_pairwise(a.skill, a.role, a.dev_dir, a.only_task, a.limit, a.model)
+        
     _print_summary(rep)
-    if not args.dry_run:
-        out = _write_report(rep)
-        print(f"\nreport written to: {out.relative_to(REPO_ROOT)}")
-    return 0
-
-
-def _check_only() -> int:
-    """Sanity check the dev set + helpers without invoking Hermes."""
-    print("[check] loading basic tasks...")
-    tasks = load_basic_tasks()
-    print(f"  loaded {len(tasks)} basic tasks")
-    bad = 0
-    for t in tasks:
-        tid = t.get("task_id", "?")
-        db = REPO_ROOT / t.get("db_path", "")
-        if not db.exists():
-            print(f"  ✗ {tid}: missing db {db.relative_to(REPO_ROOT)}")
-            bad += 1
-            continue
-        gold = t.get("gold_sql", "")
-        ok, why = is_read_only_sql(gold)
-        if not ok:
-            print(f"  ✗ {tid}: gold_sql not read-only: {why}")
-            bad += 1
-            continue
-        try:
-            rows = run_sql(db, gold)
-        except sqlite3.Error as e:
-            print(f"  ✗ {tid}: gold_sql failed: {e}")
-            bad += 1
-            continue
-        if not bag_equal(rows, rows):
-            print(f"  ✗ {tid}: bag_equal not reflexive!")
-            bad += 1
-            continue
-        print(f"  ✓ {tid}: {len(rows)} rows")
-
-    print(f"\n[check] reference tasks...")
-    refs = load_pairwise_reference_tasks()
-    print(f"  loaded {len(refs)} reference tasks")
-    for r in refs:
-        tid = r.get("task_id", "?")
-        gt = load_reference_ground_truth(tid)
-        if gt is None:
-            print(f"  ! {tid}: no ground-truth (may be intentional for student-facing variant)")
-        else:
-            print(f"  ✓ {tid}: ground-truth has {len(gt.get('bugs', []))} bugs, "
-                  f"{len(gt.get('test_cases', []))} test cases")
-
-    print(f"\n[check] done. {bad} issue(s).")
-    return 0 if bad == 0 else 1
-
+    out = _write_report(rep)
+    print(f"\nreport written to: {out.relative_to(REPO_ROOT)}")
+    return 0 if rep.total and rep.passed == rep.total else 1
 
 if __name__ == "__main__":
     sys.exit(main())
