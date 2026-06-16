@@ -154,7 +154,10 @@ def grade_basic(skill_name: str, dev_dir: str, only_task: str | None, limit: int
         
         obj = contract.read_result(rp)
         if obj is None:
-            rep.results.append(TaskResult(task_id, False, reason="no result file / invalid json", elapsed_sec=elapsed))
+            detail = f"no result file / invalid json (hermes rc={retcode}, path={rp})"
+            if outerr.strip():
+                detail += f"; hermes output: {outerr.strip()[:200]}"
+            rep.results.append(TaskResult(task_id, False, reason=detail, elapsed_sec=elapsed))
             continue
             
         ok, reason = contract.validate_basic_schema(obj, task_id)
